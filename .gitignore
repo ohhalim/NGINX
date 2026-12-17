@@ -1,0 +1,16 @@
+# Gradle
+.gradle/
+build/
+!gradle/wrapper/gradle-wrapper.jar
+
+# IDE
+.idea/
+*.iml
+out/
+.vscode/
+
+# OS
+.DS_Store
+
+# 부하 테스트 원본 출력 (요약은 load-test/results/*.md 로 커밋)
+load-test/raw/

@@ -1,0 +1,17 @@
+server:
+  port: 9090
+
+spring:
+  application:
+    name: fake-payment
+  threads:
+    virtual:
+      # sleep 중인 요청이 톰캣 스레드를 붙잡아 가짜 서버 자체가 병목이 되는 걸 막는다
+      enabled: true
+
+payment:
+  min-delay-ms: 100
+  max-delay-ms: 500
+  failure-rate: 0.1
+  hang-rate: 0.0
+  hang-ms: 10000
