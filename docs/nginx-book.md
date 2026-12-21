@@ -486,3 +486,219 @@ IP당 연결 수 제한도 방어 수단이다. nginx에서는 `limit_conn` 모�
 | 재시도에 의한 중복 결제 | 위 조건에서 POST 재시도를 켜기 | 결제 기록 2건. 재시도를 끄면 1건 |
 | Slowloris | 연결 수백 개가 1초에 1바이트씩 헤더 전송 | 헤더 기한 적용 전후로 정상 요청의 성공률과 지연 |
 | 경로 탈출 | `..`, `%2e%2e%2f`, 절대 경로, 심볼릭 링크 등 요청 모음 | 모두 403 또는 404 |
+
+## 8장 측정
+
+측정의 목적은 "빠르다"를 보이는 것이 아니라 어디서 왜 느린지를 숫자로 설명하는 것이다. 같은 조건에서 한 번에 하나만 바꾸고, 부하 생성기가 만드는 착시를 피한다.
+
+### 도구
+
+- **wrk**: `wrk -t12 -c400 -d30s http://127.0.0.1:8080/index.html`은 스레드 12개로 연결 400개를 열어 두고 30초 동안 요청을 보낸다. 연결은 스레드마다 c/t개씩 나눠 맡는다. `--latency`는 지연 분포를, `--timeout`은 시간 초과 기준을 정한다([wrk](https://github.com/wg/wrk)).
+- **wrk2**: 처리량을 고정하고 지연을 잰다(`-R`, 기본 1000). [wrk2 문서](https://github.com/giltene/wrk2)에 따르면 wrk 방식은 서버가 느려지면 부하 생성기가 요청을 덜 보내서 느린 구간이 측정에서 빠진다. 이것이 coordinated omission이다. wrk2는 "보냈어야 할 시각"부터 지연을 재고 HdrHistogram을 쓴다. 정밀도는 약 ±1ms이고, `--u_latency`로 보정 전 값과 비교할 수 있다.
+- **직접 만드는 클라이언트**: wrk는 요청을 계속 보내므로 "연결만 열고 아무것도 보내지 않는" 유휴 연결 실험에는 맞지 않는다. 연결 N개를 열어 두기만 하는 클라이언트와, 응답을 일부러 천천히 읽는 클라이언트는 직접 짠다.
+
+### 기록할 지표
+
+| 지표 | 보는 방법 |
+| --- | --- |
+| 처리량(req/s) | wrk, wrk2 출력 |
+| 지연 p50, p99, p99.9 | wrk2 `--latency` |
+| 오류(연결 실패, 시간 초과, 5xx) | wrk 출력, 서버 로그 |
+| 메모리(RSS) | `ps -o rss= -p PID`, 리눅스는 `/proc/PID/status`의 VmRSS |
+| 스레드 수 | `jcmd PID Thread.print`, 리눅스는 `/proc/PID/status`의 Threads |
+| 열린 fd 수 | `lsof -p PID \| wc -l` |
+| 연결 상태 | 맥 `netstat -an`, 리눅스 `ss -tan` |
+| GC | `-Xlog:gc` |
+
+메모리를 비교할 때는 `-Xms`와 `-Xmx`를 같은 값으로 고정한다. 힙이 자라는 양이 결과에 섞이지 않게 하기 위해서다.
+
+### 측정 원칙
+
+1. 한 번에 한 변수만 바꾼다.
+2. 부하 생성기와 서버가 같은 머신에 있으면 CPU를 나눠 쓴다. 분리할 수 없으면 결과에 그 사실을 적는다.
+3. JIT 워밍업이 끝난 뒤에 잰다.
+4. 같은 조건으로 3번 이상 돌리고 중앙값과 범위를 적는다.
+5. 환경을 적는다. CPU, 메모리, OS, JDK 버전, JVM 옵션, nginx 버전, 설정 파일.
+6. 실패한 실험도 기록한다. 저장소의 `docs/experiments/TEMPLATE.md` 형식을 쓴다.
+
+### 맥과 리눅스의 차이
+
+- 맥은 kqueue, 리눅스는 epoll을 쓴다.
+- 이 맥의 `kern.ipc.somaxconn`은 128이다. 리눅스는 커널 5.4부터 4096이다. 맥에서 연결을 한꺼번에 많이 열면 이 값에 먼저 걸릴 수 있다.
+- 도커 데스크톱은 맥 안의 리눅스 VM에서 컨테이너를 돌린다. 맥 호스트와 컨테이너 사이에 가상화 네트워크가 끼어 숫자가 왜곡된다.
+
+그래서 맥은 기능 확인용으로 쓰고, 최종 비교는 리눅스(EC2 등)에서 한다.
+
+### 비교 실험 설계
+
+9장 1단계와 3단계의 핵심 실험이다. 같은 머신, 같은 힙, 같은 정적 파일로 네 서버를 비교한다.
+
+| 서버 | 무엇을 확인하나 |
+| --- | --- |
+| 플랫폼 스레드 서버 | 연결당 스레드의 비용 |
+| 가상 스레드 서버 | 코드는 같고 스레드만 바꿨을 때의 차이 |
+| 내 이벤트 루프 | 직접 만든 멀티플렉싱의 비용 |
+| nginx | 기준선 |
+
+| 시나리오 | 조건 | 기록 |
+| --- | --- | --- |
+| A. 유휴 연결 | 연결 1천, 5천, 1만 개를 열어 두기만 한다 | 메모리, 스레드 수, fd 수, 그 상태에서 정상 요청의 p99 |
+| B. 고정 처리량 | wrk2로 같은 req/s를 보낸다 | p50, p99, p99.9, 오류 |
+| C. 최대 처리량 | wrk로 연결 수를 늘려 간다 | 처리량이 꺾이는 지점, 그때의 CPU |
+
+결과를 예측해 두지 않는다. nginx보다 느린 것은 당연하고, 어느 시나리오에서 얼마나, 왜 느린지 설명하는 것이 목표다.
+
+## 9장 구현 로드맵
+
+작업 순서는 5단계다. 1\~4단계와 8장의 측정까지 끝나면 이력서에 쓸 수 있고, 5단계까지 하면 면접에서 설명할 거리가 충분하다. 파서, 이벤트 루프, 프록시 중계 코드는 직접 짠다.
+
+| 단계 | 만들 것 | 먼저 읽을 장 | 통과 기준 |
+| --- | --- | --- | --- |
+| 1 | 연결당 스레드 정적 파일 서버 | 1장, 4장, 7장 경로 탈출 | `curl -i http://localhost:8080/`에 `www/index.html`이 오고, 브라우저에 이미지까지 뜬다. 경로 탈출 요청은 모두 거부된다 |
+| 2 | HTTP/1.1 상태 머신 파서 | 2장 | 정상 요청을 모든 위치에서 둘로 쪼개 보내도 같은 결과가 나온다. 붙여 보낸 요청 두 개가 두 개로 파싱된다 |
+| 3 | Selector 이벤트 루프 | 3장, 4장, 5장 | 1단계와 같은 조건으로 8장 시나리오 A를 돌려 비교표를 채운다 |
+| 4 | 리버스 프록시 | 6장, 7장 | 스프링 앱이 프록시를 거쳐 정상 동작하고, 6장과 7장의 실험을 재현한다 |
+| 5 | 업스트림 연결 재사용 | 1장, 6장 | 새 연결과 재사용을 처리량, p99, TIME\_WAIT 수로 비교한다 |
+
+### 1단계: 연결당 스레드 서버
+
+- `proxy` 모듈의 `Main.java`에서 시작한다. 포트는 8080, 파일은 `proxy/www` 아래에 있다.
+- 플랫폼 스레드로 먼저 만들고, 스레드를 만드는 한 줄만 바꿔 가상 스레드 버전을 만든다.
+- 측정: 8장 시나리오 A. 플랫폼 스레드가 어디서 무너지는지, 가상 스레드는 어떻게 다른지 기록한다.
+- 커밋 단위: 정적 파일 응답, 경로 탈출 방어와 테스트, 가상 스레드 전환, 측정 기록.
+
+### 2단계: 파서
+
+- 요청줄, 헤더, `Content-Length`, chunked, keep-alive, 파이프라이닝, 크기 상한을 다룬다.
+- `Content-Length`와 `Transfer-Encoding`이 함께 오면 400으로 답하고 연결을 닫는다.
+- 파서는 소켓을 모르게 만든다. 바이트를 넣으면 "요청 완성" 또는 "더 필요함"을 돌려주는 형태면 1단계 서버와 3단계 루프에서 그대로 쓸 수 있고, 테스트도 쉽다.
+
+### 3단계: 이벤트 루프
+
+- 셀렉터는 CPU 코어 수만큼 두고, accept 전용 스레드가 새 연결을 차례로 나눠 준다.
+- 연결마다 상태 객체를 붙이고, `OP_WRITE`는 보낼 데이터가 남았을 때만 켠다.
+- `select(timeout)`으로 깨어나 헤더 기한과 유휴 기한이 지난 연결을 닫는다.
+- 측정: 1단계와 같은 조건의 시나리오 A, B, C.
+
+### 4단계: 리버스 프록시
+
+- 백엔드는 저장소의 `fake-payment`(포트 9090)를 쓴다.
+- 헤더 다시 쓰기(`Host`, `X-Forwarded-For`, `X-Forwarded-Proto`, hop-by-hop 제거)를 넣는다.
+- 연결 시간 초과와 읽기 시간 초과는 504, 연결 거부와 응답 도중 끊김은 502로 답한다.
+- 송신 대기 데이터에 상한을 두고, 넘으면 백엔드 쪽 `OP_READ`를 끈다.
+- 실험: 느린 클라이언트로 백엔드 스레드 점유 시간과 프록시 메모리를 비교한다. `hang-rate`로 "승인됐는데 504"를 재현하고, 이미 보낸 POST는 재시도하지 않는 것을 확인한다.
+
+### 5단계: 연결 재사용
+
+- 백엔드 주소별 유휴 연결 큐를 만든다(6장).
+- 같은 부하에서 매번 새 연결을 열 때와 재사용할 때의 처리량, p99, TIME\_WAIT 연결 수를 비교한다.
+
+### 그다음에 할 수 있는 것
+
+- 백엔드를 두 대로 늘리고, 실패한 서버를 일정 시간 빼는 로드밸런싱
+- 설정을 다시 읽어도 진행 중인 요청이 끊기지 않는 재설정
+
+TLS, HTTP/2, gzip은 끝까지 넣지 않는다.
+
+## 10장 내 nginx.conf 줄별 해설
+
+MembershipFlow의 `nginx/nginx.conf`에서 /api/와 / 경로는 타임아웃, 버퍼, 본문 크기, 백엔드 연결 재사용을 하나도 적지 않았다. 이 값들은 모두 nginx 기본값으로 동작한다. `docker-compose.yml`은 이 파일을 `/etc/nginx/nginx.conf`에 읽기 전용으로 덮어쓰고, 이미지는 버전을 고정하지 않은 `nginx:alpine`이다.
+
+| 설정 | 하는 일 | 생략된 기본값과 영향 | 장 |
+| --- | --- | --- | --- |
+| `events { worker_connections 1024; }` | worker 하나가 동시에 열 수 있는 연결 수 | `worker_processes`가 없어 worker는 1개다. 백엔드 연결까지 포함하므로 동시 프록시 요청은 약 512개가 한도다 | 5장 |
+| `upstream backend { server backend:8081; }`, `upstream frontend { ... }` | 백엔드 주소에 이름을 붙인다 | 서버가 하나씩이라 로드밸런싱은 없다. 1.29.7 이후라면 `keepalive 32 local`이 기본으로 켜진다 | 6장 |
+| `listen 80` 서버 | ACME 인증 파일만 직접 보내고 나머지는 HTTPS로 301 | 정적 파일은 이 경로뿐이다 | 5장 |
+| `www` 서버의 `return 301` | 도메인을 하나로 통일한다 | 없음 |  |
+| `ssl_*` 줄 | TLS 인증서와 프로토콜, 세션 캐시 | 이 책의 범위 밖이다 |  |
+| `proxy_set_header Host $host` | 원래 요청의 도메인을 넘긴다 | 없으면 `$proxy_host`(upstream 이름)가 간다 | 6장 |
+| `X-Real-IP`, `X-Forwarded-For` | 클라이언트 IP를 알린다 | 백엔드는 맨 오른쪽 값만 믿어야 한다 | 6장 |
+| `X-Forwarded-Proto $scheme` | HTTPS로 들어왔다는 사실을 알린다 | 없으면 스프링의 리다이렉트 주소가 http가 된다 | 6장 |
+| `location /api/`, `/oauth2/`, `/login/oauth2/` | 백엔드로 보낸다 | `proxy_http_version`은 버전에 따라 1.0 또는 1.1이다. `proxy_read_timeout` 60s, `proxy_buffering` on, `client_max_body_size` 1m가 적용된다 | 6장, 7장 |
+| `location /ws`의 `Upgrade`, `Connection "upgrade"` | WebSocket 핸드셰이크를 백엔드까지 전달한다 | `Upgrade`는 hop-by-hop이라 적지 않으면 전달되지 않는다 | 2장, 6장 |
+| `/ws`의 `proxy_read_timeout 3600s` | 유휴 WebSocket을 1시간 유지한다 | 기본 60s이면 데이터 없는 연결이 1분 만에 끊긴다 | 6장 |
+| `location /admin/`, `/actuator/` `deny all` | 외부 접근을 막는다 | 관리 기능은 내부망에서만 호출한다 |  |
+| `location /` | 나머지는 프론트엔드로 보낸다 | `/api/`와 같은 기본값이 적용된다 | 6장 |
+
+### 읽고 나서 확인할 것
+
+- [ ] 운영 서버에서 `docker exec <nginx 컨테이너> nginx -v`로 버전을 확인한다. 1.29.7 전후에 따라 백엔드 연결 재사용 여부가 다르다. 2026년 12월에 `nginx:alpine`을 새로 받으면 1.31.11이다.
+- [ ] 이미지 태그를 버전으로 고정할지 정한다. 고정하지 않으면 같은 설정 파일이 이미지를 받는 시점마다 다르게 동작한다.
+- [ ] 1MB를 넘는 요청 본문이 필요한 API가 있는지 확인한다. 있다면 지금은 413이 난다.
+- [ ] 60초를 넘길 수 있는 API가 있는지 확인한다. 있다면 클라이언트는 504를 받고, 스프링은 처리를 계속한다.
+
+## 11장 면접 질문과 답의 뼈대
+
+답은 사실, 근거, 내가 한 일 순서로 말한다. 괄호 안의 측정값 자리는 9장을 진행하며 직접 잰 값으로만 채운다. "재현했다", "비교했다"는 답은 그 실험을 실제로 끝낸 뒤에만 쓴다.
+
+1. **epoll은 select와 무엇이 다른가?**
+   - select는 호출할 때마다 감시할 fd 전체를 넘기고 커널이 전부 훑는다. epoll은 관심 목록을 한 번 등록하고 준비된 fd만 돌려받는다.
+   - 그래서 감시 대상이 많고 대부분 쉬고 있을 때 차이가 커진다. 자바 `Selector`는 리눅스에서 epoll, 맥에서 kqueue를 쓴다.
+2. **이벤트 루프가 스레드 방식보다 항상 빠른가?**
+   - 아니다. 장점은 유휴 연결이 많을 때의 메모리와 스레드 수다. 루프 안에서 막히는 작업이 하나라도 있으면 그 루프의 모든 연결이 멈춘다.
+   - 근거: 유휴 연결 N개에서 메모리와 p99 비교(9장 1단계, 3단계 측정값).
+3. **가상 스레드가 있는데 왜 NIO를 직접 짰나?**
+   - 가상 스레드도 아래에서는 소켓을 논블로킹으로 바꾸고 epoll이나 kqueue로 기다린다. 그 구조를 직접 만들어 봐야 가상 스레드가 무엇을 대신하는지 설명할 수 있다.
+   - 같은 서버를 플랫폼 스레드, 가상 스레드, 이벤트 루프로 만들어 비교했다(9장 비교표).
+4. **내 서버는 nginx보다 어디서 왜 느린가?**
+   - 시나리오별 차이를 숫자로 말하고(8장 측정값), 원인 후보를 프로파일러나 GC 로그로 확인한 것과 추측을 나눠 말한다.
+5. **스프링 앞에 nginx를 왜 두나?**
+   - TLS 종료, 경로별 라우팅, 외부 차단(`/actuator/`), 그리고 느린 클라이언트를 대신 상대해 톰캣 스레드 200개를 빨리 돌려놓는 버퍼링이다.
+6. **502와 504의 차이는?**
+   - 502는 백엔드가 잘못된 응답을 줬거나 연결이 거부, 중단된 경우다. 504는 제때 응답이 오지 않은 경우다. 내 프록시에서는 연결 거부를 502, 읽기 시간 초과를 504로 답하게 만들었다.
+7. **프록시가 POST를 재시도하면 어떻게 되나?**
+   - 백엔드는 처리했는데 응답만 늦은 경우 같은 작업이 두 번 실행된다. fake-payment의 `hang-rate`로 결제 2건을 재현했다.
+   - 막는 법은 두 겳이다. 프록시는 이미 보낸 비멱등 요청을 재시도하지 않고(nginx도 1.9.13부터 기본으로 그렇다), 서버는 멱등키와 유니크 제약으로 중복을 막는다.
+8. **느린 클라이언트는 톰캣에 어떤 영향을 주나?**
+   - 버퍼링이 없으면 톰캣 스레드가 클라이언트가 다 받을 때까지 묶인다. `proxy_buffering on`이면 nginx가 응답을 받아 두므로 스레드가 빨리 풀린다(4단계 측정값).
+9. **TCP가 바이트 스트림이라는 것이 설계에 어떤 영향을 줬나?**
+   - `read()` 한 번이 요청 하나가 아니므로 파서를 상태 머신으로 만들고 연결마다 버퍼를 뒀다. 모든 분할 지점에서 같은 결과가 나오는 테스트로 확인했다.
+10. **`OP_WRITE`를 항상 등록해 두면?**
+    - 송신 버퍼에 자리가 있는 한 `select()`가 계속 즉시 돌아와 CPU를 100% 쓴다. 보낼 데이터가 남았을 때만 켜고 다 보내면 끈다.
+11. **worker\_connections 1024면 동시에 몇 명을 받나?**
+    - 우리 설정은 worker가 1개이고, 백엔드 연결도 이 수에 포함된다. 그래서 동시 프록시 요청은 약 512개가 한도이고, 열린 파일 수 한도도 함께 본다.
+12. **업스트림 keepalive를 켜면 무엇이 좋아지고 무엇을 조심하나?**
+    - handshake와 TIME\_WAIT가 줄어든다(5단계 측정값). 백엔드의 유휴 타임아웃이 프록시보다 짧으면 재사용 순간 502가 날 수 있다. nginx는 1.29.7부터 이것을 기본으로 켠다.
+13. **Slowloris는 어떻게 막나?**
+    - 헤더 전체에 절대 기한을 두고(nginx의 `client_header_timeout`과 같은 방식), IP당 연결 수를 제한한다. 적용 전후 정상 요청 성공률을 비교했다(7장 실험 측정값).
+
+## 부록: 참고 자료
+
+이 책을 쓰며 열어 본 문서다. 기본값과 버전은 2026년 12월 21일 조회 기준이다.
+
+### nginx
+
+- [Core functionality](https://nginx.org/en/docs/ngx_core_module.html): `worker_processes`, `worker_connections`, `accept_mutex`
+- [Connection processing methods](https://nginx.org/en/docs/events.html): select, poll, kqueue, epoll
+- [ngx\_http\_core\_module](https://nginx.org/en/docs/http/ngx_http_core_module.html): keep-alive, 클라이언트 타임아웃, 본문 크기, `reuseport`
+- [ngx\_http\_proxy\_module](https://nginx.org/en/docs/http/ngx_http_proxy_module.html): 프록시 타임아웃, 버퍼링, 재시도
+- [ngx\_http\_upstream\_module](https://nginx.org/en/docs/http/ngx_http_upstream_module.html): `keepalive`, `max_fails`, `fail_timeout`
+- [WebSocket proxying](https://nginx.org/en/docs/http/websocket.html)
+- [CHANGES](https://nginx.org/en/CHANGES): 1.29.7의 기본값 변경
+- [The Architecture of Open Source Applications: nginx](https://aosabook.org/en/v2/nginx.html)
+- [Inside NGINX: How We Designed for Performance & Scale](https://blog.nginx.org/blog/inside-nginx-how-we-designed-for-performance-scale)
+
+### HTTP
+
+- [RFC 9112 HTTP/1.1](https://www.rfc-editor.org/rfc/rfc9112.html): 메시지 형식, 본문 길이, chunked, 지속 연결
+- [RFC 9110 HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110.html): `Connection` 헤더, 멱등 메서드, 상태 코드
+
+### OS
+
+- [epoll(7)](https://man7.org/linux/man-pages/man7/epoll.7.html)
+- [listen(2)](https://man7.org/linux/man-pages/man2/listen.2.html): backlog, `somaxconn`
+- [The C10K problem](http://www.kegel.com/c10k.html)
+
+### Java와 스프링
+
+- [Virtual Threads, Java 21](https://docs.oracle.com/en/java/javase/21/core/virtual-threads.html), [Java 24](https://docs.oracle.com/en/java/javase/24/core/virtual-threads.html)
+- [Networking I/O with Virtual Threads, Under the hood](https://inside.java/2021/05/10/networking-io-with-virtual-threads/)
+- [Selector](https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/nio/channels/Selector.html), [SelectionKey](https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/nio/channels/SelectionKey.html), [Buffer](https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/nio/Buffer.html), [FileChannel](https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/nio/channels/FileChannel.html), [ServerSocket](https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/net/ServerSocket.html)
+- [java 명령](https://docs.oracle.com/en/java/javase/21/docs/specs/man/java.html): `-Xss`
+- [Tomcat HTTP Connector](https://tomcat.apache.org/tomcat-11.0-doc/config/http.html)
+- [Spring Boot Application Properties](https://docs.spring.io/spring-boot/appendix/application-properties/index.html)
+
+### 측정
+
+- [wrk](https://github.com/wg/wrk)
+- [wrk2](https://github.com/giltene/wrk2)
